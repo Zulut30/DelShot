@@ -7,10 +7,12 @@ namespace DelShot;
 public sealed class TrayAppContext : ApplicationContext
 {
     private const int HotkeyId = 0xD315;
+    private const int WmHookTrigger = 0x8000 + 0x52; // WM_APP + n, posted by the keyboard hook thread
     public static readonly uint WmTriggerCapture = NativeMethods.RegisterWindowMessage("DelShot_TriggerCapture_Msg");
 
     private readonly AppSettings _settings;
     private readonly HotkeyMessageWindow _hotkeyWindow;
+    private readonly LowLevelKeyboardHook _keyboardHook;
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _activeIcon;
     private readonly Icon _pausedIcon;
@@ -26,14 +28,16 @@ public sealed class TrayAppContext : ApplicationContext
     public TrayAppContext(AppSettings settings, bool silentStart = false)
     {
         _settings = settings;
-        _activeIcon = CreateAppIcon(paused: false);
-        _pausedIcon = CreateAppIcon(paused: true);
+        _activeIcon = AppIcon.CreateForTray(paused: false);
+        _pausedIcon = AppIcon.CreateForTray(paused: true);
 
         _hotkeyWindow = new HotkeyMessageWindow(
             onHotkey: BeginCapture,
             onExternalTrigger: BeginCapture);
+        _keyboardHook = new LowLevelKeyboardHook(_hotkeyWindow.Handle, WmHookTrigger);
 
         var menu = new ContextMenuStrip();
+        DarkMenuRenderer.Apply(menu);
 
         _captureItem = new ToolStripMenuItem("Сделать скриншот (Del)")
         {
@@ -50,6 +54,7 @@ public sealed class TrayAppContext : ApplicationContext
         menu.Items.Add(_pauseItem);
 
         var hotkeyMenu = new ToolStripMenuItem("Горячая клавиша");
+        DarkMenuRenderer.Apply(hotkeyMenu.DropDown);
         AddHotkeyOption(hotkeyMenu, HotkeyPreset.Delete, "Del (по умолчанию)");
         AddHotkeyOption(hotkeyMenu, HotkeyPreset.CtrlDelete, "Ctrl + Del");
         AddHotkeyOption(hotkeyMenu, HotkeyPreset.AltDelete, "Alt + Del");
@@ -73,6 +78,10 @@ public sealed class TrayAppContext : ApplicationContext
 
         menu.Items.Add(new ToolStripSeparator());
 
+        var aboutItem = new ToolStripMenuItem($"О программе  ·  v{AppInfo.Version}");
+        aboutItem.Click += (_, _) => AppInfo.OpenRepository();
+        menu.Items.Add(aboutItem);
+
         var exitItem = new ToolStripMenuItem("Выход");
         exitItem.Click += (_, _) => ExitThread();
         menu.Items.Add(exitItem);
@@ -93,6 +102,7 @@ public sealed class TrayAppContext : ApplicationContext
         };
 
         ApplyHotkey(_settings.Hotkey, notifyOnError: true);
+        ScheduleWarmUp(_settings);
 
         if (!silentStart)
         {
@@ -100,7 +110,7 @@ public sealed class TrayAppContext : ApplicationContext
             string startMsg = _settings.Hotkey == HotkeyPreset.Paused
                 ? "DelShot запущен (горячая клавиша на паузе)"
                 : $"DelShot готов  •  Нажмите {hkLabel} для скриншота";
-            ToastForm.ShowToast(startMsg, ScreenCapture.GetPhysicalCursorPosition(), Color.FromArgb(0x0A, 0x84, 0xFF));
+            ToastForm.ShowToast(startMsg, ScreenCapture.GetPhysicalCursorPosition(), Color.FromArgb(0x0A, 0x84, 0xFF), ToastKind.Info);
         }
     }
 
@@ -168,11 +178,15 @@ public sealed class TrayAppContext : ApplicationContext
 
         if (isPaused || vk == 0)
         {
+            _keyboardHook.Configure(0, 0);
             return;
         }
 
+        // The low-level hook sees the key even inside fullscreen apps and games that block hotkeys;
+        // RegisterHotKey stays as the fallback for elevated (admin) windows the hook cannot see.
+        _keyboardHook.Configure(vk, mods);
         _hotkeyRegistered = NativeMethods.RegisterHotKey(_hotkeyWindow.Handle, HotkeyId, mods, vk);
-        if (!_hotkeyRegistered && notifyOnError)
+        if (!_hotkeyRegistered && !_keyboardHook.IsInstalled && notifyOnError)
         {
             _trayIcon.ShowBalloonTip(
                 4000,
@@ -201,29 +215,86 @@ public sealed class TrayAppContext : ApplicationContext
 
         // Temporarily release global hotkey so Delete works inside inline Text tool
         UnregisterCurrentHotkey();
+        _keyboardHook.Disarm();
 
         ScreenSnapshot? snapshot = null;
+        OverlayForm? overlay = null;
         try
         {
-            snapshot = ScreenCapture.CaptureVirtualScreen();
-            var overlay = new OverlayForm(snapshot, _settings);
-            _activeOverlay = overlay;
-            overlay.FormClosed += (_, _) =>
+            // The screen is captured on a worker thread while the overlay window and its back buffer
+            // are prepared here; both halves take tens of milliseconds, so they overlap.
+            snapshot = ScreenCapture.BeginCapture();
+            overlay = new OverlayForm(snapshot, _settings);
+            overlay.PrepareOffscreen();
+            snapshot.WaitUntilReady();
+
+            var shown = overlay;
+            _activeOverlay = shown;
+            shown.FormClosed += (_, _) =>
             {
                 _activeOverlay = null;
-                overlay.Dispose();
+                shown.Dispose();
                 ApplyHotkey(_settings.Hotkey, notifyOnError: false);
                 GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
             };
-            overlay.Show();
+            shown.Show();
         }
         catch (Exception ex)
         {
-            snapshot?.Dispose();
+            if (overlay is not null) overlay.Dispose(); // the overlay owns the snapshot
+            else snapshot?.Dispose();
             _activeOverlay = null;
             ApplyHotkey(_settings.Hotkey, notifyOnError: false);
-            ToastForm.ShowToast($"Ошибка захвата: {ex.Message}", ScreenCapture.GetPhysicalCursorPosition(), Color.FromArgb(0xFF, 0x3B, 0x30));
+            ToastForm.ShowToast($"Ошибка захвата  •  {ex.Message}", ScreenCapture.GetPhysicalCursorPosition(), Color.FromArgb(0xFF, 0x3B, 0x30), ToastKind.Error);
         }
+    }
+
+    /// <summary>
+    /// Shortly after start, run the capture pipeline invisibly on a 16×16 region and every drawing path
+    /// of the overlay on a tiny bitmap: DLLs, fonts, the thread pool and our code get loaded and compiled
+    /// now instead of on the first Del press.
+    /// </summary>
+    private static void ScheduleWarmUp(AppSettings settings)
+    {
+        var timer = new System.Windows.Forms.Timer { Interval = 1500 };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            timer.Dispose();
+            try
+            {
+                // Real capture + a hidden (never shown) overlay window with its back buffer
+                var virtualBounds = ScreenCapture.GetVirtualScreenBounds();
+                var region = new Rectangle(virtualBounds.X, virtualBounds.Y, 16, 16);
+                using (var warmOverlay = new OverlayForm(ScreenCapture.CaptureRegion(region), settings))
+                {
+                    warmOverlay.PrepareOffscreen();
+                }
+
+                using var bmp = new Bitmap(96, 96, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                using var g = Graphics.FromImage(bmp);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+                var monitor = new Rectangle(0, 0, 1920, 1080);
+                var selection = new Rectangle(40, 40, 400, 300);
+                var layout = ToolbarRenderer.ComputeLayout(selection, monitor, monitor, 1f);
+                ToolbarRenderer.DrawHintPill(g, "Warm [Esc] up", monitor, 1f);
+                ToolbarRenderer.DrawCrosshairGuides(g, new Point(20, 20), monitor);
+                ToolbarRenderer.DrawSelectionFrame(g, selection, 1f, showHandles: true);
+                ToolbarRenderer.DrawDimensionBadge(g, selection, monitor, 1f);
+                ToolbarRenderer.DrawToolbar(g, layout, DrawingTool.Arrow, Color.Red, canUndo: true, hoveredItem: layout.Items[0]);
+                ToolbarRenderer.DrawHudPill(g, "4 px", layout, Color.Red, 4f);
+                ToolbarRenderer.DrawLoupe(g, bmp, new Point(48, 48), monitor, 1f);
+                using var dimmed = ScreenCapture.CreateDimmedCopy(bmp);
+            }
+            catch
+            {
+                // Warm-up is best effort only.
+            }
+        };
+        timer.Start();
     }
 
     private void ToggleAutostart()
@@ -249,6 +320,7 @@ public sealed class TrayAppContext : ApplicationContext
     protected override void ExitThreadCore()
     {
         UnregisterCurrentHotkey();
+        _keyboardHook.Dispose();
         _activeOverlay?.Close();
         _hotkeyWindow.DestroyHandle();
         _trayIcon.Visible = false;
@@ -256,51 +328,6 @@ public sealed class TrayAppContext : ApplicationContext
         _activeIcon.Dispose();
         _pausedIcon.Dispose();
         base.ExitThreadCore();
-    }
-
-    public static Icon CreateAppIcon(bool paused = false)
-    {
-        using var bmp = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-
-            Color borderCol = paused ? Color.FromArgb(165, 140, 145, 155) : Color.FromArgb(215, 95, 165, 255);
-            Color arrowCol = paused ? Color.FromArgb(220, 155, 160, 170) : Color.FromArgb(255, 255, 59, 48);
-
-            using (var bgPath = Annotation.CreateRoundedRectPath(new RectangleF(1.5f, 1.5f, 29f, 29f), 7f))
-            using (var bgBrush = new SolidBrush(Color.FromArgb(255, 24, 28, 36)))
-            using (var borderPen = new Pen(borderCol, 1.6f))
-            {
-                g.FillPath(bgBrush, bgPath);
-                g.DrawPath(borderPen, bgPath);
-            }
-
-            using (var cropPen = new Pen(Color.FromArgb(paused ? 140 : 225, 235, 242, 255), 2.0f)
-            {
-                StartCap = LineCap.Round,
-                EndCap = LineCap.Round
-            })
-            {
-                g.DrawLine(cropPen, 7f, 11.5f, 7f, 7f);
-                g.DrawLine(cropPen, 7f, 7f, 11.5f, 7f);
-                g.DrawLine(cropPen, 25f, 20.5f, 25f, 25f);
-                g.DrawLine(cropPen, 25f, 25f, 20.5f, 25f);
-            }
-
-            PointF[] arrow = Annotation.BuildArrowPolygon(new PointF(9.5f, 22.5f), new PointF(23.5f, 8.5f), 2.8f);
-            if (arrow.Length > 0)
-            {
-                using var arrowBrush = new SolidBrush(arrowCol);
-                g.FillPolygon(arrowBrush, arrow);
-            }
-        }
-
-        IntPtr hIcon = bmp.GetHicon();
-        var cloned = (Icon)Icon.FromHandle(hIcon).Clone();
-        NativeMethods.DestroyIcon(hIcon);
-        return cloned;
     }
 
     private sealed class HotkeyMessageWindow : NativeWindow
@@ -317,7 +344,7 @@ public sealed class TrayAppContext : ApplicationContext
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == NativeMethods.WM_HOTKEY && m.WParam.ToInt32() == HotkeyId)
+            if ((m.Msg == NativeMethods.WM_HOTKEY && m.WParam.ToInt32() == HotkeyId) || m.Msg == WmHookTrigger)
             {
                 _onHotkey();
                 return;

@@ -43,6 +43,7 @@ public sealed class OverlayForm : Form
 
     private Rectangle _selection = Rectangle.Empty;
     private Rectangle _lastDimensionBadgeBounds = Rectangle.Empty;
+    private Rectangle _lastLoupeBounds = Rectangle.Empty;
     private bool _hasSelection;
     private InteractionMode _mode = InteractionMode.None;
     private ResizeHandle _activeHandle = ResizeHandle.None;
@@ -62,6 +63,10 @@ public sealed class OverlayForm : Form
 
     private string? _hudMessage;
     private readonly System.Windows.Forms.Timer _hudTimer;
+
+    private bool _cloaked;
+    private bool _bufferReserved;
+    private Size _previousMaxBuffer;
 
     protected override CreateParams CreateParams
     {
@@ -111,6 +116,36 @@ public sealed class OverlayForm : Form
         };
     }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        // Appear instantly (no DWM open/close animation) and stay cloaked until the first frame is
+        // painted, so the screen never flashes an empty window.
+        NativeMethods.SetDwmFlag(Handle, NativeMethods.DWMWA_TRANSITIONS_FORCEDISABLED, true);
+        _cloaked = NativeMethods.SetDwmFlag(Handle, NativeMethods.DWMWA_CLOAK, true);
+    }
+
+    /// <summary>
+    /// Creates the (hidden) window and a pre-faulted full-size back buffer. Called while the screen
+    /// capture is still running in the background, so this work is off the critical path.
+    /// </summary>
+    public void PrepareOffscreen()
+    {
+        _ = Handle;
+
+        var context = BufferedGraphicsManager.Current;
+        if (!_bufferReserved)
+        {
+            _previousMaxBuffer = context.MaximumBuffer;
+            _bufferReserved = true;
+        }
+        // Keep one buffer for the whole session instead of allocating 50+ MB on every WM_PAINT
+        context.MaximumBuffer = new Size(Width + 1, Height + 1);
+        using var target = CreateGraphics();
+        using var buffer = context.Allocate(target, ClientRectangle);
+        buffer.Graphics.Clear(Color.Black); // touch the pages now rather than during the first paint
+    }
+
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
@@ -119,9 +154,20 @@ public sealed class OverlayForm : Form
             NativeMethods.HWND_TOPMOST,
             _virtualBounds.X, _virtualBounds.Y, _virtualBounds.Width, _virtualBounds.Height,
             NativeMethods.SWP_SHOWWINDOW);
+        // Triggered from the keyboard hook (fullscreen apps/games) Windows may refuse plain activation.
+        NativeMethods.ForceForeground(Handle);
         Activate();
         Focus();
-        NativeMethods.SetForegroundWindow(Handle);
+
+        Update();   // paint the first frame synchronously while still cloaked...
+        Uncloak();  // ...then reveal it in one go
+    }
+
+    private void Uncloak()
+    {
+        if (!_cloaked || !IsHandleCreated) return;
+        _cloaked = false;
+        NativeMethods.SetDwmFlag(Handle, NativeMethods.DWMWA_CLOAK, false);
     }
 
     protected override void WndProc(ref Message m)
@@ -167,7 +213,7 @@ public sealed class OverlayForm : Form
         if (!_hasSelection && _mode == InteractionMode.None && _hasCursorClient)
         {
             var curMon = _snapshot.FindMonitorAtClientPoint(_cursorClient);
-            DrawCrosshairGuides(g, _cursorClient, curMon.ClientBounds);
+            ToolbarRenderer.DrawCrosshairGuides(g, _cursorClient, curMon.ClientBounds);
         }
 
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -195,17 +241,15 @@ public sealed class OverlayForm : Form
 
             g.Restore(state);
 
-            // Crisp double-contrast selection border
-            DrawSelectionFrame(g, _selection);
-
-            // Resize handles once selection is finalized
-            if (_hasSelection && _mode != InteractionMode.DrawingAnnotation)
-            {
-                DrawResizeHandles(g, _selection);
-            }
+            // Selection outline with corner brackets; edge handles once selection is finalized
+            var selMon = _snapshot.FindMonitorAtClientPoint(_selection.Location);
+            ToolbarRenderer.DrawSelectionFrame(
+                g,
+                _selection,
+                _toolbarLayout?.Scale ?? selMon.DpiScale,
+                showHandles: _hasSelection && _mode != InteractionMode.DrawingAnnotation);
 
             // Live dimensions pill (W x H) using cached monitor metrics (zero P/Invoke)
-            var selMon = _snapshot.FindMonitorAtClientPoint(_selection.Location);
             _lastDimensionBadgeBounds = ToolbarRenderer.DrawDimensionBadge(g, _selection, selMon.ClientBounds, selMon.DpiScale);
 
             // Floating toolbar
@@ -224,79 +268,71 @@ public sealed class OverlayForm : Form
         {
             ToolbarRenderer.DrawHintPill(
                 g,
-                "Выделите область  •  Ctrl+A — весь экран  •  Esc — отмена",
+                "Выделите область    [Ctrl+A] весь экран    [Esc] отмена",
                 _initialMonitor.ClientBounds,
                 _initialMonitor.DpiScale);
         }
 
-        // Subtle temporary HUD pill (e.g., stroke thickness change)
+        // Subtle temporary HUD pill (stroke thickness with a live sample in the active color)
         if (!string.IsNullOrEmpty(_hudMessage) && _hasSelection && _toolbarLayout is not null)
         {
-            DrawHudPill(g, _hudMessage, _toolbarLayout);
+            ToolbarRenderer.DrawHudPill(g, _hudMessage, _toolbarLayout, _activeColor, _strokeWidth);
         }
-    }
 
-    private static void DrawCrosshairGuides(Graphics g, Point pt, Rectangle monClient)
-    {
-        if (!monClient.Contains(pt)) return;
-        using var shadowPen = new Pen(Color.FromArgb(75, 0, 0, 0), 1f);
-        using var guidePen = new Pen(Color.FromArgb(120, 255, 255, 255), 1f);
-        g.DrawLine(shadowPen, monClient.Left, pt.Y + 1, monClient.Right, pt.Y + 1);
-        g.DrawLine(shadowPen, pt.X + 1, monClient.Top, pt.X + 1, monClient.Bottom);
-        g.DrawLine(guidePen, monClient.Left, pt.Y, monClient.Right, pt.Y);
-        g.DrawLine(guidePen, pt.X, monClient.Top, pt.X, monClient.Bottom);
-    }
-
-    private void DrawSelectionFrame(Graphics g, Rectangle sel)
-    {
-        var outerRect = new RectangleF(sel.X - 0.5f, sel.Y - 0.5f, sel.Width + 1f, sel.Height + 1f);
-        using (var darkPen = new Pen(Color.FromArgb(165, 0, 0, 0), 2.5f))
+        // Inline text editor frame (the TextBox itself is a borderless child control)
+        if (_inlineTextBox is not null)
         {
-            g.DrawRectangle(darkPen, outerRect.X, outerRect.Y, outerRect.Width, outerRect.Height);
+            DrawInlineTextFrame(g, _inlineTextBox);
         }
-        using var accentPen = new Pen(Color.FromArgb(245, 72, 168, 255), 1.5f);
-        g.DrawRectangle(accentPen, outerRect.X, outerRect.Y, outerRect.Width, outerRect.Height);
-    }
 
-    private void DrawResizeHandles(Graphics g, Rectangle sel)
-    {
-        float scale = _toolbarLayout?.Scale ?? _initialMonitor.DpiScale;
-        float r = 4.5f * scale;
-        using var fill = new SolidBrush(Color.White);
-        using var stroke = new Pen(Color.FromArgb(240, 10, 132, 255), Math.Max(1.4f, 1.5f * scale));
-
-        foreach (var (_, pt) in GetHandlePoints(sel))
+        // Magnifier next to the cursor until the area is chosen
+        if (!_hasSelection && _hasCursorClient)
         {
-            var rect = new RectangleF(pt.X - r, pt.Y - r, r * 2f, r * 2f);
-            g.FillEllipse(fill, rect);
-            g.DrawEllipse(stroke, rect);
+            var loupeMon = _snapshot.FindMonitorAtClientPoint(_cursorClient);
+            _lastLoupeBounds = ToolbarRenderer.DrawLoupe(
+                g, _snapshot.RawBitmap, _cursorClient, loupeMon.ClientBounds, loupeMon.DpiScale, _virtualBounds.Location);
+        }
+
+        if (_cloaked)
+        {
+            BeginInvoke(new Action(Uncloak)); // safety net: reveal after this paint reaches the window
         }
     }
 
-    private static void DrawHudPill(Graphics g, string text, ToolbarLayout layout)
+    private float CurrentScale => _toolbarLayout?.Scale ?? _initialMonitor.DpiScale;
+
+    private Rectangle GetInlineFrameBounds(Rectangle box, bool includeShadow)
     {
-        float s = layout.Scale;
-        using var font = new Font("Segoe UI", 12f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-        SizeF sz = g.MeasureString(text, font);
-        float w = sz.Width + 20f * s;
-        float h = sz.Height + 10f * s;
-        float x = layout.BarBounds.Left + (layout.BarBounds.Width - w) / 2f;
-        float y = layout.BarBounds.Top - h - 10f * s;
-        if (y < layout.MonitorClientBounds.Top + 8f * s)
+        float s = CurrentScale;
+        var r = box;
+        r.Inflate((int)Math.Ceiling(8 * s), (int)Math.Ceiling(5 * s));
+        if (includeShadow)
         {
-            y = layout.BarBounds.Bottom + 10f * s;
+            int shadow = (int)Math.Ceiling(7 * s) + 2;
+            r.Inflate(shadow, shadow);
         }
+        return r;
+    }
 
-        var rect = new RectangleF(x, y, w, h);
-        using var path = Annotation.CreateRoundedRectPath(rect, h / 2f);
-        using var bg = new SolidBrush(Color.FromArgb(230, 18, 20, 26));
-        using var border = new Pen(Color.FromArgb(70, 255, 255, 255), Math.Max(1f, s));
-        using var fg = new SolidBrush(Color.White);
-        using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-
-        g.FillPath(bg, path);
+    private void DrawInlineTextFrame(Graphics g, TextBox box)
+    {
+        float s = CurrentScale;
+        var frame = GetInlineFrameBounds(box.Bounds, includeShadow: false);
+        Theme.DrawSoftShadow(g, frame, 8f * s, s, spread: 5f, strength: 60);
+        using var path = Theme.RoundRect(frame, 8f * s);
+        using var fill = new SolidBrush(box.BackColor);
+        using var border = new Pen(Color.FromArgb(230, Theme.SelectionLine), Math.Max(1.5f, 1.5f * s));
+        g.FillPath(fill, path);
         g.DrawPath(border, path);
-        g.DrawString(text, font, fg, rect, sf);
+    }
+
+    private void MoveLoupe(Point cursor)
+    {
+        _cursorClient = cursor;
+        _hasCursorClient = true;
+        InvalidateSafe(_lastLoupeBounds);
+        var mon = _snapshot.FindMonitorAtClientPoint(cursor);
+        InvalidateSafe(ToolbarRenderer.GetLoupeBounds(cursor, mon.ClientBounds, mon.DpiScale));
     }
 
     private ToolbarLayout ComputeCachedToolbarLayout(Rectangle sel)
@@ -439,8 +475,10 @@ public sealed class OverlayForm : Form
             case InteractionMode.Selecting:
             {
                 Rectangle oldSel = _selection;
-                _selection = NormalizeRect(_dragStart, ClampToClient(e.Location));
+                Point clamped = ClampToClient(e.Location);
+                _selection = NormalizeRect(_dragStart, clamped);
                 InvalidateSelectionDelta(oldSel, _selection);
+                MoveLoupe(clamped);
                 return;
             }
 
@@ -513,8 +551,7 @@ public sealed class OverlayForm : Form
                 if (!_hasSelection)
                 {
                     Point prev = _cursorClient;
-                    _cursorClient = e.Location;
-                    _hasCursorClient = true;
+                    MoveLoupe(e.Location);
                     InvalidateCrosshairStrips(prev);
                     InvalidateCrosshairStrips(_cursorClient);
                 }
@@ -766,7 +803,7 @@ public sealed class OverlayForm : Form
         _settings.StrokeWidth = _strokeWidth;
         _settings.Save();
 
-        _hudMessage = $"Толщина: {(int)_strokeWidth} px";
+        _hudMessage = $"Толщина  {(int)_strokeWidth} px";
         _hudTimer.Stop();
         _hudTimer.Start();
         Invalidate();
@@ -827,8 +864,8 @@ public sealed class OverlayForm : Form
 
         var tb = new TextBox
         {
-            BorderStyle = BorderStyle.FixedSingle,
-            BackColor = Color.FromArgb(24, 26, 32),
+            BorderStyle = BorderStyle.None,
+            BackColor = Color.FromArgb(30, 32, 40),
             ForeColor = _activeColor == Color.FromArgb(0x1C, 0x1C, 0x1E) ? Color.White : _activeColor,
             Font = new Font("Segoe UI", fontSizePx, FontStyle.Bold, GraphicsUnit.Pixel),
             Location = location,
@@ -838,8 +875,10 @@ public sealed class OverlayForm : Form
 
         tb.TextChanged += (_, _) =>
         {
+            Rectangle before = GetInlineFrameBounds(tb.Bounds, includeShadow: true);
             Size sz = TextRenderer.MeasureText(tb.Text + "WW", tb.Font);
             tb.Width = Math.Clamp(sz.Width + 16, minW, maxW);
+            InvalidateSafe(Rectangle.Union(before, GetInlineFrameBounds(tb.Bounds, includeShadow: true)));
         };
 
         tb.KeyDown += (_, ke) =>
@@ -860,6 +899,7 @@ public sealed class OverlayForm : Form
 
         _inlineTextBox = tb;
         Controls.Add(tb);
+        InvalidateSafe(GetInlineFrameBounds(tb.Bounds, includeShadow: true));
         tb.Focus();
     }
 
@@ -867,7 +907,7 @@ public sealed class OverlayForm : Form
     {
         if (_inlineTextBox is null) return;
         string text = _inlineTextBox.Text.Trim();
-        var boxBounds = _inlineTextBox.Bounds;
+        var boxBounds = GetInlineFrameBounds(_inlineTextBox.Bounds, includeShadow: true);
 
         Controls.Remove(_inlineTextBox);
         _inlineTextBox.Dispose();
@@ -892,7 +932,7 @@ public sealed class OverlayForm : Form
     private void CancelInlineText()
     {
         if (_inlineTextBox is null) return;
-        var boxBounds = _inlineTextBox.Bounds;
+        var boxBounds = GetInlineFrameBounds(_inlineTextBox.Bounds, includeShadow: true);
         Controls.Remove(_inlineTextBox);
         _inlineTextBox.Dispose();
         _inlineTextBox = null;
@@ -916,11 +956,11 @@ public sealed class OverlayForm : Form
 
         if (ok)
         {
-            ToastForm.ShowToast($"Скопировано в буфер  •  {sel.Width}×{sel.Height}", anchorScreen);
+            ToastForm.ShowToast($"Скопировано в буфер  •  {sel.Width} × {sel.Height} px", anchorScreen);
         }
         else
         {
-            ToastForm.ShowToast("Не удалось записать в буфер обмена", anchorScreen, Color.FromArgb(0xFF, 0x3B, 0x30));
+            ToastForm.ShowToast("Не удалось записать в буфер обмена", anchorScreen, Color.FromArgb(0xFF, 0x3B, 0x30), ToastKind.Error);
         }
     }
 
@@ -950,7 +990,7 @@ public sealed class OverlayForm : Form
         Hide();
         Close();
 
-        ToastForm.ShowToast($"Сохранено и скопировано: {fileName}", anchorScreen, Color.FromArgb(0x0A, 0x84, 0xFF));
+        ToastForm.ShowToast($"Сохранено и скопировано  •  {fileName}", anchorScreen, Color.FromArgb(0x0A, 0x84, 0xFF));
     }
 
     private void SaveWithDialogAndClose()
@@ -980,7 +1020,7 @@ public sealed class OverlayForm : Form
             finalBmp.Save(dlg.FileName, fmt);
             _settings.SaveDirectory = Path.GetDirectoryName(dlg.FileName);
             _settings.Save();
-            ToastForm.ShowToast($"Сохранено: {Path.GetFileName(dlg.FileName)}", anchorScreen, Color.FromArgb(0x0A, 0x84, 0xFF));
+            ToastForm.ShowToast($"Сохранено  •  {Path.GetFileName(dlg.FileName)}", anchorScreen, Color.FromArgb(0x0A, 0x84, 0xFF));
         }
 
         Close();
@@ -1169,7 +1209,8 @@ public sealed class OverlayForm : Form
     private void InvalidateSelectionDelta(Rectangle oldSel, Rectangle newSel, bool includeHandles = false)
     {
         float s = _toolbarLayout?.Scale ?? _initialMonitor.DpiScale;
-        int borderPad = includeHandles ? (int)Math.Ceiling(10 * s) : 5;
+        // Covers the corner brackets (drawn up to ~5*s px inside the edge) and edge handles
+        int borderPad = includeHandles ? (int)Math.Ceiling(10 * s) : (int)Math.Ceiling(6 * s) + 2;
 
         using var region = new Region();
         region.MakeEmpty();
@@ -1231,6 +1272,14 @@ public sealed class OverlayForm : Form
         if (disposing)
         {
             _hudTimer.Dispose();
+            if (_bufferReserved)
+            {
+                // Give the session-sized back buffer back to the OS right away
+                var context = BufferedGraphicsManager.Current;
+                context.Invalidate();
+                context.MaximumBuffer = _previousMaxBuffer;
+                _bufferReserved = false;
+            }
             _inlineTextBox?.Dispose();
             _activeAnnotation?.Dispose();
             foreach (var ann in _annotations) ann.Dispose();

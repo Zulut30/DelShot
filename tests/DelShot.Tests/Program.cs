@@ -194,12 +194,78 @@ internal static class TestRunner
         Assert(s1.ActiveColor.R == 0xFF && s1.ActiveColor.G == 0xCC && s1.ActiveColor.B == 0x00, "AppSettings color parsing works");
 
         // 6. Active & paused tray icon generation
-        using (var activeIco = TrayAppContext.CreateAppIcon(paused: false))
-        using (var pausedIco = TrayAppContext.CreateAppIcon(paused: true))
+        using (var activeIco = AppIcon.Create(paused: false))
+        using (var pausedIco = AppIcon.Create(paused: true))
         {
             Assert(activeIco.Width == 32 && activeIco.Height == 32, $"Active tray icon created cleanly ({activeIco.Width}x{activeIco.Height})");
             Assert(pausedIco.Width == 32 && pausedIco.Height == 32, $"Paused tray icon created cleanly ({pausedIco.Width}x{pausedIco.Height})");
         }
+        using (var trayIco = AppIcon.Create(paused: false, size: 28))
+        {
+            Assert(trayIco.Width == 28 && trayIco.Height == 28, $"Tray icon renders at DPI size ({trayIco.Width}x{trayIco.Height})");
+        }
+
+        // 7. SIMD dimming is bit-exact with the scalar formula (odd width exercises the scalar tail)
+        using (var src = new Bitmap(37, 5, PixelFormat.Format32bppPArgb))
+        {
+            var rnd = new Random(42);
+            var data = src.LockBits(new Rectangle(0, 0, 37, 5), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+            var raw = new byte[data.Stride * 5];
+            rnd.NextBytes(raw);
+            for (int i = 3; i < raw.Length; i += 4) raw[i] = 0; // like a fresh BitBlt: alpha 0
+            var expected = (byte[])raw.Clone();
+            System.Runtime.InteropServices.Marshal.Copy(raw, 0, data.Scan0, raw.Length);
+            src.UnlockBits(data);
+
+            using var dst = new Bitmap(37, 5, PixelFormat.Format32bppPArgb);
+            ScreenCapture.DimInto(src, dst, 112, normalizeSourceAlpha: true);
+
+            var sd = src.LockBits(new Rectangle(0, 0, 37, 5), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+            var dd = dst.LockBits(new Rectangle(0, 0, 37, 5), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+            var srcAfter = new byte[raw.Length];
+            var dimmed = new byte[raw.Length];
+            System.Runtime.InteropServices.Marshal.Copy(sd.Scan0, srcAfter, 0, raw.Length);
+            System.Runtime.InteropServices.Marshal.Copy(dd.Scan0, dimmed, 0, raw.Length);
+            src.UnlockBits(sd);
+            dst.UnlockBits(dd);
+
+            bool exact = true;
+            for (int i = 0; i < raw.Length; i += 4)
+            {
+                for (int c = 0; c < 3; c++)
+                {
+                    exact &= dimmed[i + c] == (byte)((expected[i + c] * 112) >> 8);
+                    exact &= srcAfter[i + c] == expected[i + c];
+                }
+                exact &= dimmed[i + 3] == 255 && srcAfter[i + 3] == 255;
+            }
+            Assert(exact, "SIMD dimming matches scalar formula and normalizes source alpha");
+        }
+
+        // 8. Magnifier never leaves the monitor, even at its corners
+        var loupeMonitors = new[] { (mon1Client, 1.0f), (mon2Client, 1.75f) };
+        bool loupeInside = true;
+        foreach (var (mon, scale) in loupeMonitors)
+        {
+            foreach (var p in new[] { new Point(mon.Left + 2, mon.Top + 2), new Point(mon.Right - 3, mon.Bottom - 3), new Point(mon.Left + mon.Width / 2, mon.Bottom - 3), new Point(mon.Right - 3, mon.Top + 2) })
+            {
+                var card = ToolbarRenderer.GetLoupeBounds(p, mon, scale);
+                int shadow = (int)Math.Ceiling(11 * scale) + 2;
+                card.Inflate(-shadow, -shadow);
+                loupeInside &= mon.Contains(card);
+            }
+        }
+        Assert(loupeInside, "Loupe card stays inside the monitor at every corner");
+
+        // 9. Tooltips/HUD open on the side of the toolbar facing away from the selection
+        var below = ToolbarRenderer.ComputeLayout(new Rectangle(200, 500, 600, 300), virtualBounds, mon1Client, 1f);
+        var above = ToolbarRenderer.ComputeLayout(new Rectangle(200, 900, 600, 520), virtualBounds, mon1Client, 1f);
+        Assert(below.PopupsBelow && below.BarBounds.Top >= 800, "Toolbar under the selection shows popups below it");
+        Assert(!above.PopupsBelow && above.BarBounds.Bottom <= 900, "Toolbar above the selection shows popups above it");
+
+        // 10. Toast text splits into title and subtitle
+        Assert(ToastForm.SplitMessage("Скопировано  •  10 × 20 px") == ("Скопировано", "10 × 20 px"), "Toast message splits on the bullet");
+        Assert(ToastForm.SplitMessage("Готово") == ("Готово", (string?)null), "Toast message without bullet has no subtitle");
 
         Console.WriteLine(failed == 0 ? "ALL TESTS PASSED!" : $"FAILED: {failed}");
         return failed;
